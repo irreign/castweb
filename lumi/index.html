@@ -183,7 +183,7 @@
   .form-row2{ display:flex; gap:10px; }
   .form-row2 > *{ flex:1; min-width:0; }
   .manage-row{ display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--divider); }
-  .manage-row .m1{ flex:1; min-width:0; font-size:14px; font-weight:500; }
+  .manage-row .m1{ flex:1; min-width:0; font-size:14px; font-weight:500; cursor:pointer; }
   .manage-row .m2{ font-size:12.5px; color:var(--ink-faint); }
   .add-form{ margin-top:14px; padding:14px; background:var(--canvas-raised); border-radius:16px; }
   .small-btn{ margin-top:12px; width:100%; padding:11px; border:0; border-radius:12px; background:var(--ink); color:var(--canvas); font-family:inherit; font-size:13.5px; font-weight:600; cursor:pointer; }
@@ -401,6 +401,7 @@
           <div>
             <div class="form-label">Cash on hand</div>
             <input class="text-input" id="setCash" type="number" step="0.01">
+            <p class="hint" id="cashAsOfHint" style="margin-top:4px;"></p>
           </div>
           <div>
             <div class="form-label">Monthly income</div>
@@ -414,8 +415,12 @@
         <hr class="hairline">
         <div class="eyebrow">Bills</div>
         <div id="billsManage"></div>
+        <p class="hint" style="margin-top:14px;">Tap a bill's name to edit it.</p>
         <div class="add-form">
-          <div class="form-label" style="margin-top:0;">Add a bill</div>
+          <div style="display:flex; justify-content:space-between; align-items:baseline;">
+            <div class="form-label" style="margin-top:0;" id="billFormTitle">Add a bill</div>
+            <span class="back-link" id="billCancelEdit" style="display:none; margin-bottom:0;">Cancel</span>
+          </div>
           <input class="text-input" id="newBillName" placeholder="Name">
           <div class="form-row2" style="margin-top:10px;">
             <input class="text-input" id="newBillAmount" type="number" step="0.01" placeholder="Amount">
@@ -427,8 +432,12 @@
         <hr class="hairline">
         <div class="eyebrow">Goals</div>
         <div id="goalsManage"></div>
+        <p class="hint" style="margin-top:14px;">Tap a goal's name to edit it.</p>
         <div class="add-form">
-          <div class="form-label" style="margin-top:0;">Add a goal</div>
+          <div style="display:flex; justify-content:space-between; align-items:baseline;">
+            <div class="form-label" style="margin-top:0;" id="goalFormTitle">Add a goal</div>
+            <span class="back-link" id="goalCancelEdit" style="display:none; margin-bottom:0;">Cancel</span>
+          </div>
           <div class="form-row2">
             <input class="text-input" id="newGoalEmoji" placeholder="🎯" maxlength="4">
             <input class="text-input" id="newGoalName" placeholder="Name">
@@ -443,6 +452,16 @@
           <button class="small-btn" id="addGoalBtn">Add goal</button>
         </div>
 
+        <hr class="hairline">
+        <div class="eyebrow">Backup</div>
+        <p class="hint" style="margin-top:0;">Everything lives in one Cloudflare KV document — export a copy now and then in case you ever need to restore it.</p>
+        <div class="form-row2" style="margin-top:12px;">
+          <button class="small-btn" id="exportBtn" style="margin-top:0;">Export backup</button>
+          <button class="small-btn" id="importBtn" style="margin-top:0; background:var(--canvas); color:var(--ink); border:1.5px solid var(--divider);">Import backup</button>
+        </div>
+        <input type="file" id="importFile" accept="application/json" style="display:none;">
+
+        <hr class="hairline">
         <p class="hint">Your passcode is set on the Cloudflare Pages project itself (Settings → Environment variables → LUMI_PIN), not here.</p>
         <button class="ghost-btn" id="logoutBtn">Log out of this device</button>
       </section>
@@ -477,6 +496,8 @@
   const CATS = ['Dining Out','Groceries','Transport','Shopping','Entertainment','Bills','Other'];
   let state = null;
   let currentGoalId = null;
+  let editingBillId = null;
+  let editingGoalId = null;
 
   const $ = (sel) => document.querySelector(sel);
   const el = (id) => document.getElementById(id);
@@ -490,9 +511,20 @@
     const s = (abs % 1 === 0) ? abs.toLocaleString('en-SG') : abs.toLocaleString('en-SG',{minimumFractionDigits:2,maximumFractionDigits:2});
     return (n<0?'-':'') + 'S$' + s;
   }
+  const ESCAPE_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
+  function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>ESCAPE_MAP[c]); }
   function daysInMonth(y,m){ return new Date(y,m+1,0).getDate(); }
   function startOfDay(d){ const c=new Date(d); c.setHours(0,0,0,0); return c; }
   function addDays(d,n){ const c=new Date(d); c.setDate(c.getDate()+n); return c; }
+  // Date-only strings ("YYYY-MM-DD") must be parsed as a LOCAL calendar date.
+  // new Date("YYYY-MM-DD") parses as UTC midnight, which lands on the wrong
+  // calendar day in any timezone behind UTC — this avoids that entirely.
+  function parseLocalDate(s){
+    if(s instanceof Date) return s;
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
+    if(m) return new Date(+m[1], +m[2]-1, +m[3]);
+    return new Date(s);
+  }
   function nextOccurrence(dayOfMonth, from){
     from = startOfDay(from||new Date());
     const y=from.getFullYear(), m=from.getMonth();
@@ -573,7 +605,20 @@
     const pin = getPin();
     try{
       const res = await apiPost(pin, state);
-      if(!res.ok){ showToast("Couldn't save — try again"); }
+      if(res.status===409){
+        // Another device wrote since this one last loaded. Rather than
+        // silently overwrite it, take the server's copy as the new truth
+        // and tell the user plainly — their last change here didn't stick.
+        const body = await res.json().catch(()=>({}));
+        if(body && body.state){ state = body.state; renderAll(); }
+        showToast('Updated on another device — refreshed, please redo your last change');
+      } else if(!res.ok){
+        const body = await res.json().catch(()=>({}));
+        showToast(body.error || "Couldn't save — try again");
+      } else {
+        const body = await res.json().catch(()=>({}));
+        if(typeof body._v === 'number') state._v = body._v;
+      }
     }catch(e){ showToast("Couldn't save — check connection"); }
     saving=false;
     if(savePending){ savePending=false; saveState(); }
@@ -589,7 +634,7 @@
     const goalsTotal = sum(state.goals.map(g=>g.monthlyContribution||0));
     const discretionary = (state.profile.incomeAmount||0) - billsTotal - goalsTotal;
     const monthStart = new Date(y,m,1);
-    const spent = sum(state.transactions.filter(t=> new Date(t.date) >= monthStart).map(t=>t.amount||0));
+    const spent = sum(state.transactions.filter(t=> parseLocalDate(t.date) >= monthStart).map(t=>t.amount||0));
     const remaining = discretionary - spent;
     const safeToday = Math.max(0, remaining) / Math.max(1,daysRemaining);
     const safeWeek = safeToday * Math.min(7, daysRemaining);
@@ -611,10 +656,20 @@
   function categoryTotals(fromD, toD){
     const map = {};
     state.transactions.forEach(t=>{
-      const d = new Date(t.date);
+      const d = parseLocalDate(t.date);
       if(d>=fromD && d<toD){ map[t.category] = (map[t.category]||0) + (t.amount||0); }
     });
     return map;
+  }
+
+  // Cash on hand is anchored to the date it was last confirmed (cashAsOf),
+  // so "Available" is a running balance that only reflects transactions
+  // since then — it doesn't silently reset every time the calendar month
+  // turns over the way a plain "cash minus this month's spend" would.
+  function availableCash(){
+    const asOf = state.profile.cashAsOf ? startOfDay(parseLocalDate(state.profile.cashAsOf)) : startOfDay(new Date());
+    const spentSince = sum(state.transactions.filter(t=> parseLocalDate(t.date) >= asOf).map(t=>t.amount||0));
+    return (state.profile.cashOnHand||0) - spentSince;
   }
 
   // ---------------- rendering ----------------
@@ -647,13 +702,13 @@
         const daysUntil = Math.round((startOfDay(ev.date)-startOfDay(new Date()))/86400000);
         const color = isIncome ? 'var(--accent-2)' : (daysUntil<=3 ? 'var(--danger)' : 'var(--warning)');
         return '<div class="next-item"><span class="next-dot" style="background:'+color+'"></span>'
-          + '<div><div class="label">'+ev.label+'</div><div class="sub">'+fmtRelative(ev.date)+'</div></div>'
+          + '<div><div class="label">'+escapeHtml(ev.label)+'</div><div class="sub">'+fmtRelative(ev.date)+'</div></div>'
           + '<span class="amt" style="color:'+color+'">'+(isIncome?'+':'−')+fmtMoney(Math.abs(ev.amount))+'</span></div>';
       }).join('');
     }
 
     el('positionRow').innerHTML = [
-      [fmtMoney(state.profile.cashOnHand - mc.spent), 'Available'],
+      [fmtMoney(availableCash()), 'Available'],
       [fmtMoney(mc.billsTotal), 'Committed'],
       [fmtMoney(mc.goalsTotal), 'Goals']
     ].map(p=>'<div class="position-item"><div class="val">'+p[0]+'</div><div class="lbl">'+p[1]+'</div></div>').join('');
@@ -692,16 +747,17 @@
   }
 
   function renderRecent(){
-    const list = state.transactions.slice().sort((a,b)=> new Date(b.date)-new Date(a.date) || (b.id>a.id?1:-1)).slice(0,8);
+    const list = state.transactions.slice().sort((a,b)=> parseLocalDate(b.date)-parseLocalDate(a.date) || (b.id>a.id?1:-1)).slice(0,8);
     if(list.length===0){ el('recentList').innerHTML='<div class="empty-note">No transactions yet.</div>'; return; }
     el('recentList').innerHTML = '<div class="eyebrow">Recent</div>' + list.map(t=>
       '<div class="recent-row" data-id="'+t.id+'">'
-      + '<div class="main"><div class="m">'+t.merchant+'</div><div class="c">'+t.category+' · '+t.date+'</div></div>'
+      + '<div class="main"><div class="m">'+escapeHtml(t.merchant)+'</div><div class="c">'+escapeHtml(t.category)+' · '+t.date+'</div></div>'
       + '<div class="a">'+fmtMoney(t.amount)+'</div>'
       + '<button class="x-btn" data-del="'+t.id+'">×</button></div>'
     ).join('');
     el('recentList').querySelectorAll('[data-del]').forEach(btn=>{
       btn.addEventListener('click', ()=>{
+        if(!confirm('Delete this transaction?')) return;
         state.transactions = state.transactions.filter(t=>t.id!==btn.dataset.del);
         saveState(); renderHome(); renderRecent();
       });
@@ -727,8 +783,8 @@
     el('goalsRows').innerHTML = state.goals.map(g=>{
       const pct = clamp(Math.round(((g.current||0)/(g.target||1))*100),0,100);
       return '<div class="goal-row" data-id="'+g.id+'">'
-        + '<div class="goal-emoji">'+(g.emoji||'🎯')+'</div>'
-        + '<div class="goal-main"><div class="name">'+g.name+'</div><div class="amt">'+fmtMoney(g.current)+' / '+fmtMoney(g.target)+'</div>'
+        + '<div class="goal-emoji">'+escapeHtml(g.emoji||'🎯')+'</div>'
+        + '<div class="goal-main"><div class="name">'+escapeHtml(g.name)+'</div><div class="amt">'+fmtMoney(g.current)+' / '+fmtMoney(g.target)+'</div>'
         + '<div class="goal-track"><div class="goal-fill" style="width:'+pct+'%"></div></div></div>'
         + '<div class="goal-pct">'+pct+'%</div></div>';
     }).join('');
@@ -774,21 +830,38 @@
     el('setName').value = state.profile.name||'';
     el('setAccount').value = state.profile.accountName||'';
     el('setCash').value = state.profile.cashOnHand||0;
+    el('cashAsOfHint').textContent = state.profile.cashAsOf ? ('As of '+state.profile.cashAsOf+' — change this number to re-anchor it to today.') : '';
     el('setIncome').value = state.profile.incomeAmount||0;
     el('setIncomeDay').value = state.profile.incomeDay||1;
 
     el('billsManage').innerHTML = state.bills.length ? state.bills.map(b=>
-      '<div class="manage-row" data-id="'+b.id+'"><div class="m1">'+b.name+'</div><div class="m2">'+fmtMoney(b.amount)+' · day '+b.day+'</div><button class="x-btn" data-delbill="'+b.id+'">×</button></div>'
+      '<div class="manage-row" data-id="'+b.id+'"><div class="m1" data-editbill="'+b.id+'">'+escapeHtml(b.name)+'</div><div class="m2">'+fmtMoney(b.amount)+' · day '+b.day+'</div><button class="x-btn" data-delbill="'+b.id+'">×</button></div>'
     ).join('') : '<div class="empty-note">No bills yet.</div>';
+    el('billsManage').querySelectorAll('[data-editbill]').forEach(label=>{
+      label.addEventListener('click', ()=> startEditBill(label.dataset.editbill));
+    });
     el('billsManage').querySelectorAll('[data-delbill]').forEach(btn=>{
-      btn.addEventListener('click', ()=>{ state.bills = state.bills.filter(b=>b.id!==btn.dataset.delbill); saveState(); renderSettings(); renderHome(); });
+      btn.addEventListener('click', ()=>{
+        if(!confirm('Delete this bill?')) return;
+        state.bills = state.bills.filter(b=>b.id!==btn.dataset.delbill);
+        if(editingBillId===btn.dataset.delbill) cancelEditBill();
+        saveState(); renderSettings(); renderHome();
+      });
     });
 
     el('goalsManage').innerHTML = state.goals.length ? state.goals.map(g=>
-      '<div class="manage-row" data-id="'+g.id+'"><div class="m1">'+(g.emoji||'')+' '+g.name+'</div><div class="m2">'+fmtMoney(g.monthlyContribution)+'/mo</div><button class="x-btn" data-delgoal="'+g.id+'">×</button></div>'
+      '<div class="manage-row" data-id="'+g.id+'"><div class="m1" data-editgoal="'+g.id+'">'+escapeHtml(g.emoji||'')+' '+escapeHtml(g.name)+'</div><div class="m2">'+fmtMoney(g.monthlyContribution)+'/mo</div><button class="x-btn" data-delgoal="'+g.id+'">×</button></div>'
     ).join('') : '<div class="empty-note">No goals yet.</div>';
+    el('goalsManage').querySelectorAll('[data-editgoal]').forEach(label=>{
+      label.addEventListener('click', ()=> startEditGoal(label.dataset.editgoal));
+    });
     el('goalsManage').querySelectorAll('[data-delgoal]').forEach(btn=>{
-      btn.addEventListener('click', ()=>{ state.goals = state.goals.filter(g=>g.id!==btn.dataset.delgoal); saveState(); renderSettings(); renderGoalsList(); renderHome(); });
+      btn.addEventListener('click', ()=>{
+        if(!confirm('Delete this goal?')) return;
+        state.goals = state.goals.filter(g=>g.id!==btn.dataset.delgoal);
+        if(editingGoalId===btn.dataset.delgoal) cancelEditGoal();
+        saveState(); renderSettings(); renderGoalsList(); renderHome();
+      });
     });
   }
 
@@ -954,7 +1027,7 @@
     if(goal && goal.monthlyContribution>0){
       const delayDays = Math.round(amount / (goal.monthlyContribution/30));
       el('affGoalImpact').style.display='flex';
-      el('affGoalImpact').innerHTML = (goal.emoji||'')+' Could delay your '+goal.name+' goal by roughly '+delayDays+' day'+(delayDays===1?'':'s')+' if it comes out of that budget.';
+      el('affGoalImpact').innerHTML = escapeHtml(goal.emoji||'')+' Could delay your '+escapeHtml(goal.name)+' goal by roughly '+delayDays+' day'+(delayDays===1?'':'s')+' if it comes out of that budget.';
     } else {
       el('affGoalImpact').style.display='none';
     }
@@ -967,37 +1040,135 @@
 
   // ---------------- settings screen ----------------
   el('saveProfileBtn').addEventListener('click', ()=>{
+    const newCash = parseFloat(el('setCash').value)||0;
+    // Re-anchor the running balance only when the cash figure itself
+    // actually changes — otherwise saving the rest of the profile would
+    // silently forget any spending logged since the last anchor date.
+    if(newCash !== state.profile.cashOnHand){
+      state.profile.cashAsOf = new Date().toISOString().slice(0,10);
+    }
     state.profile.name = el('setName').value.trim();
     state.profile.accountName = el('setAccount').value.trim();
-    state.profile.cashOnHand = parseFloat(el('setCash').value)||0;
+    state.profile.cashOnHand = newCash;
     state.profile.incomeAmount = parseFloat(el('setIncome').value)||0;
     state.profile.incomeDay = clamp(parseInt(el('setIncomeDay').value)||1,1,31);
     saveState(); renderHome(); el('fAccount').value = state.profile.accountName;
     showToast('Profile saved');
   });
+  function startEditBill(id){
+    const b = state.bills.find(x=>x.id===id);
+    if(!b) return;
+    editingBillId = id;
+    el('newBillName').value = b.name;
+    el('newBillAmount').value = b.amount;
+    el('newBillDay').value = b.day;
+    el('billFormTitle').textContent = 'Edit bill';
+    el('addBillBtn').textContent = 'Save changes';
+    el('billCancelEdit').style.display = 'inline';
+    el('newBillName').scrollIntoView({block:'center', behavior:'smooth'});
+  }
+  function cancelEditBill(){
+    editingBillId = null;
+    el('newBillName').value=''; el('newBillAmount').value=''; el('newBillDay').value='';
+    el('billFormTitle').textContent = 'Add a bill';
+    el('addBillBtn').textContent = 'Add bill';
+    el('billCancelEdit').style.display = 'none';
+  }
+  el('billCancelEdit').addEventListener('click', cancelEditBill);
   el('addBillBtn').addEventListener('click', ()=>{
     const name = el('newBillName').value.trim();
     const amount = parseFloat(el('newBillAmount').value);
     const day = clamp(parseInt(el('newBillDay').value)||1,1,31);
     if(!name || !amount){ showToast('Enter a name and amount'); return; }
+    if(editingBillId){
+      const b = state.bills.find(x=>x.id===editingBillId);
+      if(b){ b.name=name; b.amount=amount; b.day=day; }
+      cancelEditBill();
+      saveState(); renderSettings(); renderHome();
+      showToast('Bill updated');
+      return;
+    }
     state.bills.push({ id: uid(), name, amount, day });
     saveState(); renderSettings(); renderHome();
     el('newBillName').value=''; el('newBillAmount').value=''; el('newBillDay').value='';
     showToast('Bill added');
   });
+
+  function startEditGoal(id){
+    const g = state.goals.find(x=>x.id===id);
+    if(!g) return;
+    editingGoalId = id;
+    el('newGoalEmoji').value = g.emoji||'';
+    el('newGoalName').value = g.name;
+    el('newGoalTarget').value = g.target;
+    el('newGoalCurrent').value = g.current;
+    el('newGoalMonthly').value = g.monthlyContribution;
+    el('goalFormTitle').textContent = 'Edit goal';
+    el('addGoalBtn').textContent = 'Save changes';
+    el('goalCancelEdit').style.display = 'inline';
+    el('newGoalName').scrollIntoView({block:'center', behavior:'smooth'});
+  }
+  function cancelEditGoal(){
+    editingGoalId = null;
+    el('newGoalEmoji').value=''; el('newGoalName').value=''; el('newGoalTarget').value=''; el('newGoalCurrent').value=''; el('newGoalMonthly').value='';
+    el('goalFormTitle').textContent = 'Add a goal';
+    el('addGoalBtn').textContent = 'Add goal';
+    el('goalCancelEdit').style.display = 'none';
+  }
+  el('goalCancelEdit').addEventListener('click', cancelEditGoal);
   el('addGoalBtn').addEventListener('click', ()=>{
     const name = el('newGoalName').value.trim();
     const target = parseFloat(el('newGoalTarget').value);
     if(!name || !target){ showToast('Enter a name and target'); return; }
-    state.goals.push({
-      id: uid(), emoji: el('newGoalEmoji').value.trim() || '🎯', name,
-      target, current: parseFloat(el('newGoalCurrent').value)||0,
-      monthlyContribution: parseFloat(el('newGoalMonthly').value)||0
-    });
+    const emoji = el('newGoalEmoji').value.trim() || '🎯';
+    const current = parseFloat(el('newGoalCurrent').value)||0;
+    const monthlyContribution = parseFloat(el('newGoalMonthly').value)||0;
+    if(editingGoalId){
+      const g = state.goals.find(x=>x.id===editingGoalId);
+      if(g){ g.emoji=emoji; g.name=name; g.target=target; g.current=current; g.monthlyContribution=monthlyContribution; }
+      cancelEditGoal();
+      saveState(); renderSettings(); renderGoalsList(); renderHome();
+      showToast('Goal updated');
+      return;
+    }
+    state.goals.push({ id: uid(), emoji, name, target, current, monthlyContribution });
     saveState(); renderSettings(); renderGoalsList(); renderHome();
     el('newGoalEmoji').value=''; el('newGoalName').value=''; el('newGoalTarget').value=''; el('newGoalCurrent').value=''; el('newGoalMonthly').value='';
     showToast('Goal added');
   });
+
+  el('exportBtn').addEventListener('click', ()=>{
+    const blob = new Blob([JSON.stringify(state, null, 2)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lumi-backup-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+    showToast('Backup downloaded');
+  });
+  el('importBtn').addEventListener('click', ()=> el('importFile').click());
+  el('importFile').addEventListener('change', (e)=>{
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if(!file) return;
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      let parsed;
+      try{ parsed = JSON.parse(reader.result); }
+      catch(err){ showToast('That file is not valid JSON'); return; }
+      if(!parsed || typeof parsed!=='object' || !parsed.profile || !Array.isArray(parsed.bills) || !Array.isArray(parsed.goals) || !Array.isArray(parsed.transactions)){
+        showToast('That file does not look like a Lumi backup'); return;
+      }
+      if(!confirm('Replace everything currently in the app with this backup?')) return;
+      parsed._v = state._v; // keep this device's known version so the write is accepted
+      state = parsed;
+      saveState(); renderAll();
+      showToast('Backup restored');
+    };
+    reader.readAsText(file);
+  });
+
   el('logoutBtn').addEventListener('click', ()=>{
     clearPin(); state=null;
     el('tabbar').style.display='flex';
